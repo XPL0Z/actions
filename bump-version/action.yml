@@ -1,0 +1,196 @@
+name: 'Bump Version'
+description: 'Bump the project version from a "version: major|minor|fix" line in the pull request description: preview it while the pull request is open, commit it to the base branch on merge'
+
+inputs:
+  mode:
+    description: 'check: validate the line and preview the next version (open pull request). bump: commit the bump to the base branch (merged pull request)'
+    required: true
+  type:
+    description: 'Project type: js, python or file'
+    required: true
+  path:
+    description: 'Path to the version file when type is file'
+    required: false
+    default: '.version'
+  commit-message:
+    description: 'Message of the bump commit; {version} and {number} are replaced by the new version and the pull request number'
+    required: false
+    default: '[chore] Bump the version to {version} (#{number})'
+  github-token:
+    description: 'Token used to read the base branch (check) and to push the bump commit (bump, needs contents: write)'
+    required: true
+
+outputs:
+  level:
+    description: 'major, minor or patch; empty when the description has no version line'
+    value: ${{ steps.run.outputs.level }}
+  current-version:
+    description: 'Version on the base branch before the bump'
+    value: ${{ steps.run.outputs.current_version }}
+  next-version:
+    description: 'Version after the bump; empty when there is nothing to bump'
+    value: ${{ steps.run.outputs.next_version }}
+  bumped:
+    description: 'true if a bump commit was pushed (bump mode), false otherwise'
+    value: ${{ steps.run.outputs.bumped }}
+  commit-sha:
+    description: 'SHA of the bump commit, if any'
+    value: ${{ steps.run.outputs.commit_sha }}
+
+runs:
+  using: 'composite'
+  steps:
+    - id: run
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        TYPE: ${{ inputs.type }}
+        VERSION_PATH: ${{ inputs.path }}
+        COMMIT_MESSAGE: ${{ inputs.commit-message }}
+        TOKEN: ${{ inputs.github-token }}
+        EVENT: ${{ github.event_name }}
+        ACTION: ${{ github.event.action }}
+        BODY: ${{ github.event.pull_request.body }}
+        NUMBER: ${{ github.event.pull_request.number }}
+        BASE_REF: ${{ github.event.pull_request.base.ref }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        MERGED: ${{ github.event.pull_request.merged }}
+        MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+      run: |
+        set -euo pipefail
+        echo "::add-mask::$TOKEN"
+        echo "bumped=false" >> "$GITHUB_OUTPUT"
+
+        case "$EVENT" in
+          pull_request | pull_request_target) ;;
+          *) echo "::error::bump-version runs on pull_request or pull_request_target events, not $EVENT." && exit 1 ;;
+        esac
+        case "$TYPE" in
+          js) FILE=package.json ;;
+          python) FILE=setup.py ;;
+          file) FILE="$VERSION_PATH" ;;
+          *) echo "::error::Unknown type \"$TYPE\": use js, python or file." && exit 1 ;;
+        esac
+
+        # Reads the version from the file content on stdin.
+        read_version() {
+          case "$TYPE" in
+            js) jq -r '.version // empty' ;;
+            python) grep -oE "version[[:space:]]*=[[:space:]]*[\"'][^\"']*[\"']" | head -n 1 | sed -E "s/.*[\"']([^\"']*)[\"']$/\1/" ;;
+            file) tr -d '[:space:]' ;;
+          esac
+        }
+        # Writes $1 as the version in $FILE; only the version string changes.
+        write_version() {
+          case "$TYPE" in
+            js) sed -i -E "0,/(\"version\"[[:space:]]*:[[:space:]]*\")[^\"]*(\")/s//\1$1\2/" "$FILE" ;;
+            python) sed -i -E "0,/(version[[:space:]]*=[[:space:]]*[\"'])[^\"']*([\"'])/s//\1$1\2/" "$FILE" ;;
+            file) printf '%s\n' "$1" > "$FILE" ;;
+          esac
+        }
+        next_version() { # current level
+          local core="${1%%-*}" major minor patch
+          if ! [[ "$core" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::\"$1\" in $FILE is not a x.y.z version." >&2
+            return 1
+          fi
+          IFS=. read -r major minor patch <<< "$core"
+          case "$2" in
+            major) echo "$((major + 1)).0.0" ;;
+            minor) echo "$major.$((minor + 1)).0" ;;
+            patch) echo "$major.$minor.$((patch + 1))" ;;
+          esac
+        }
+
+        # Last line `version: <word>` outside code fences. Prose such as
+        # "Version: see the README" (several words) is not a version line.
+        value=$(printf '%s\n' "$BODY" | awk '
+          { sub(/\r$/, "") }
+          /^[[:space:]]*(```|~~~)/ { fence = !fence; next }
+          !fence && tolower($0) ~ /^[[:space:]]*version[[:space:]]*:[[:space:]]*[^[:space:]]+[[:space:]]*$/ {
+            line = $0
+            sub(/^[^:]*:[[:space:]]*/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            value = tolower(line)
+          }
+          END { print value }')
+        case "$value" in
+          "") level="" ;;
+          major | minor) level="$value" ;;
+          fix | patch) level="patch" ;;
+          *) echo "::error::Unknown \"version: $value\" in the description: use major, minor or fix." && exit 1 ;;
+        esac
+        echo "level=$level" >> "$GITHUB_OUTPUT"
+
+        if [ "$MODE" = "check" ]; then
+          current=$(GH_TOKEN="$TOKEN" gh api "repos/$GITHUB_REPOSITORY/contents/$FILE?ref=$BASE_REF" --jq .content | base64 -d | read_version)
+          echo "current_version=$current" >> "$GITHUB_OUTPUT"
+          if [ -z "$level" ]; then
+            echo "No \`version:\` line in the description: merging bumps no version." >> "$GITHUB_STEP_SUMMARY"
+          else
+            next=$(next_version "$current" "$level")
+            echo "next_version=$next" >> "$GITHUB_OUTPUT"
+            echo "Merging bumps the version ($level): v$current → **v$next**, if $BASE_REF is still at v$current." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          cat "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+
+        [ "$MODE" = "bump" ] || { echo "::error::Unknown mode \"$MODE\": use check or bump."; exit 1; }
+        # Only on the merge itself: an `edited` event on a merged pull request
+        # still says merged, and must not bump again.
+        if [ "$ACTION" != "closed" ] || [ "$MERGED" != "true" ]; then
+          echo "::notice::Not a merge ($ACTION): nothing to bump."
+          exit 0
+        fi
+        if [ -z "$level" ]; then
+          echo "::notice::No version line in #$NUMBER: nothing to bump."
+          exit 0
+        fi
+        if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" != "false" ]; then
+          echo "::error::bump mode needs a full checkout: actions/checkout with fetch-depth: 0."
+          exit 1
+        fi
+
+        # Authenticates with the token given, ignoring the credentials of the
+        # checkout (which may be read-only or absent).
+        REMOTE="https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git"
+        g() { git -c "http.https://github.com/.extraheader=" "$@"; }
+
+        # Bumped by hand: the pull request's own commits change the version,
+        # compared with the base branch where the branch left it (not
+        # base.sha, which is stale once another pull request has bumped it).
+        # The pull request is only read as data, never run.
+        g fetch -q "$REMOTE" "$HEAD_SHA" "$MERGE_SHA"
+        fork_point=$(git merge-base "$HEAD_SHA" "$MERGE_SHA^1")
+        before=$(git show "$fork_point:$FILE" | read_version)
+        after=$(git show "$HEAD_SHA:$FILE" | read_version)
+        if [ "$before" != "$after" ]; then
+          echo "::notice::#$NUMBER already bumped $FILE by hand ($before → $after): no second bump."
+          exit 0
+        fi
+
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        # Bumps the base branch as it is now, so pull requests merged in
+        # parallel never claim the same number; retries if it moves meanwhile.
+        for attempt in 1 2 3; do
+          g fetch -q "$REMOTE" "$BASE_REF"
+          git checkout -q --detach FETCH_HEAD
+          current=$(read_version < "$FILE")
+          next=$(next_version "$current" "$level")
+          write_version "$next"
+          message=${COMMIT_MESSAGE//\{version\}/$next}
+          message=${message//\{number\}/$NUMBER}
+          git commit -q -m "$message" -- "$FILE"
+          if g push -q "$REMOTE" "HEAD:refs/heads/$BASE_REF"; then
+            echo "current_version=$current" >> "$GITHUB_OUTPUT"
+            echo "next_version=$next" >> "$GITHUB_OUTPUT"
+            echo "bumped=true" >> "$GITHUB_OUTPUT"
+            echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "::notice::Bumped the version: v$current → v$next."
+            exit 0
+          fi
+        done
+        echo "::error::Could not push the version bump to $BASE_REF."
+        exit 1
