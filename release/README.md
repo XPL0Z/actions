@@ -21,6 +21,7 @@ Commits are grouped automatically by prefix: `[feat]`, `[fix]`, `[refactor]`, `[
 |------|----------|-------------|
 | `version` | yes | Version to release, without the `v` prefix |
 | `github-token` | yes | Token used to create the GitHub release |
+| `target` | no | Commit SHA or branch to tag when the tag does not exist yet (default: the repository default branch). Set it when the commit to release may no longer be the tip of the branch, and check out the same commit so the notes match |
 
 ## Example
 
