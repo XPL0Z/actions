@@ -1,0 +1,146 @@
+name: 'PR Version'
+description: 'Read the last "version: major|minor|fix" line of a pull request (description, then comments) and show the version merging it will release'
+
+inputs:
+  type:
+    description: 'Project type: js, python or file'
+    required: true
+  path:
+    description: 'Path to the version file when type is file'
+    required: false
+    default: '.version'
+  pr-number:
+    description: 'Pull request to read the version line from'
+    required: false
+    default: ${{ github.event.pull_request.number || github.event.issue.number }}
+  base:
+    description: 'Branch the current version is read from. Defaults to the pull request base branch'
+    required: false
+    default: ''
+  trusted-associations:
+    description: 'Comma-separated author associations whose comments count, besides the pull request author'
+    required: false
+    default: 'OWNER,MEMBER,COLLABORATOR'
+  github-token:
+    description: 'GitHub token used to read the pull request, its comments and the version file'
+    required: true
+
+outputs:
+  source:
+    description: 'Link to the comment (or the description) the version line was taken from'
+    value: ${{ steps.level.outputs.source }}
+  level:
+    description: 'major, minor or patch; empty when neither the description nor a comment has a version line'
+    value: ${{ steps.level.outputs.level }}
+  current:
+    description: 'Current version on the base branch'
+    value: ${{ steps.next.outputs.current }}
+  next:
+    description: 'Version merging the pull request will release; empty without a version line'
+    value: ${{ steps.next.outputs.next }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Read the version line
+      id: level
+      shell: bash
+      env:
+        NUMBER: ${{ inputs.pr-number }}
+        BASE: ${{ inputs.base }}
+        TRUSTED: ${{ inputs.trusted-associations }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        [ -z "$NUMBER" ] && echo "::error::No pull request: run on a pull request event or set pr-number." && exit 1
+        # Last line `version: <word>` outside code fences; prose such as
+        # "Version: see the README" (several words) is not a version line.
+        parse() {
+          awk '
+            { sub(/\r$/, "") }
+            /^[[:space:]]*(```|~~~)/ { fence = !fence; next }
+            !fence && tolower($0) ~ /^[[:space:]]*version[[:space:]]*:[[:space:]]*[^[:space:]]+[[:space:]]*$/ {
+              line = $0
+              sub(/^[^:]*:[[:space:]]*/, "", line)
+              sub(/[[:space:]]+$/, "", line)
+              value = tolower(line)
+            }
+            END { print value }'
+        }
+
+        pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER")
+        author=$(jq -r .user.login <<< "$pr")
+        [ -z "$BASE" ] && BASE=$(jq -r .base.ref <<< "$pr")
+        echo "base=$BASE" >> "$GITHUB_OUTPUT"
+
+        # The description first, then each comment in order: the last version
+        # line wins. Only comments from the pull request author or a trusted
+        # association count, so a passer-by cannot pick the version.
+        value=$(jq -r '.body // ""' <<< "$pr" | parse)
+        source=$(jq -r .html_url <<< "$pr")
+        while IFS=$'\t' read -r login association url body; do
+          case ",$TRUSTED," in
+            *",$association,"*) ;;
+            *) [ "$login" = "$author" ] || continue ;;
+          esac
+          v=$(printf '%s' "$body" | base64 -d | parse)
+          [ -n "$v" ] && value="$v" && source="$url"
+        done < <(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments?per_page=100" \
+          --jq '.[] | [.user.login, .author_association, .html_url, ((.body // "") | @base64)] | @tsv')
+
+        case "$value" in
+          "") level="" ;;
+          major | minor) level="$value" ;;
+          fix | patch) level="patch" ;;
+          *)
+            echo "::error::Unknown \"version: $value\" ($source): use major, minor or fix."
+            exit 1
+            ;;
+        esac
+        echo "level=$level" >> "$GITHUB_OUTPUT"
+        [ -n "$level" ] && echo "source=$source" >> "$GITHUB_OUTPUT"
+        true
+
+    - name: Compute the next version
+      id: next
+      shell: bash
+      env:
+        TYPE: ${{ inputs.type }}
+        FILE_PATH: ${{ inputs.path }}
+        BASE: ${{ steps.level.outputs.base }}
+        SOURCE: ${{ steps.level.outputs.source }}
+        LEVEL: ${{ steps.level.outputs.level }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        case "$TYPE" in
+          js) file=package.json ;;
+          python) file=setup.py ;;
+          file) file="$FILE_PATH" ;;
+          *) echo "::error::Unknown type \"$TYPE\": use js, python or file." && exit 1 ;;
+        esac
+        read_version() {
+          case "$TYPE" in
+            js) jq -r '.version // empty' ;;
+            python) python3 -c "
+        import re, sys
+        m = re.search(r'version\s*=\s*[\"\'](.*?)[\"\']', sys.stdin.read())
+        print(m.group(1) if m else '')" ;;
+            file) tr -d '[:space:]' ;;
+          esac
+        }
+
+        current=$(gh api "repos/$GITHUB_REPOSITORY/contents/$file?ref=$BASE" --jq .content | base64 -d | read_version)
+        [ -z "$current" ] && echo "::error::No version found in $file on $BASE" && exit 1
+        echo "current=$current" >> "$GITHUB_OUTPUT"
+
+        if [ -z "$LEVEL" ]; then
+          echo "No \`version:\` line in the description or the comments: merging releases no new version (unless $file is bumped by hand)." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+        IFS=. read -r major minor patch <<< "${current%%-*}"
+        case "$LEVEL" in
+          major) next="$((major + 1)).0.0" ;;
+          minor) next="$major.$((minor + 1)).0" ;;
+          patch) next="$major.$minor.$((patch + 1))" ;;
+        esac
+        echo "next=$next" >> "$GITHUB_OUTPUT"
+        echo "Merging bumps the version ($LEVEL, from [this line]($SOURCE)): v$current → **v$next**, if $BASE is still at v$current." >> "$GITHUB_STEP_SUMMARY"
