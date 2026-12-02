@@ -1,0 +1,128 @@
+name: 'Bump Version'
+description: 'On a merged pull request, bump the version on the base branch and push it as one commit. Requires a checkout with fetch-depth: 0 and a token that can push.'
+
+inputs:
+  type:
+    description: 'Project type: js, python or file'
+    required: true
+  path:
+    description: 'Path to the version file when type is file'
+    required: false
+    default: '.version'
+  level:
+    description: 'major, minor or patch (the level output of pr-version); nothing is bumped when empty'
+    required: true
+  commit-message:
+    description: 'Message of the bump commit; {version} is replaced by the new version, and " (#N)" is appended'
+    required: false
+    default: '[chore] Bump the version to {version}'
+  branch:
+    description: 'Branch to bump and push to'
+    required: false
+    default: ${{ github.event.pull_request.base.ref }}
+  pr-number:
+    description: 'Number of the merged pull request'
+    required: false
+    default: ${{ github.event.pull_request.number }}
+  head-sha:
+    description: 'Last commit of the merged pull request'
+    required: false
+    default: ${{ github.event.pull_request.head.sha }}
+  merge-sha:
+    description: 'Merge commit of the pull request'
+    required: false
+    default: ${{ github.event.pull_request.merge_commit_sha }}
+
+outputs:
+  sha:
+    description: 'The bump commit; empty when nothing was bumped'
+    value: ${{ steps.bump.outputs.sha }}
+  version:
+    description: 'The bumped version; empty when nothing was bumped'
+    value: ${{ steps.bump.outputs.version }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Bump the version
+      id: bump
+      shell: bash
+      env:
+        TYPE: ${{ inputs.type }}
+        FILE_PATH: ${{ inputs.path }}
+        LEVEL: ${{ inputs.level }}
+        BRANCH: ${{ inputs.branch }}
+        NUMBER: ${{ inputs.pr-number }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+        MERGED: ${{ inputs.merge-sha }}
+        MESSAGE: ${{ inputs.commit-message }}
+      run: |
+        case "$LEVEL" in
+          major | minor | patch) ;;
+          "") echo "No version level: nothing to bump." && exit 0 ;;
+          *) echo "::error::Unknown level \"$LEVEL\": use major, minor or patch." && exit 1 ;;
+        esac
+        case "$TYPE" in
+          js) file=package.json ;;
+          python) file=setup.py ;;
+          file) file="$FILE_PATH" ;;
+          *) echo "::error::Unknown type \"$TYPE\": use js, python or file." && exit 1 ;;
+        esac
+        read_version() {
+          case "$TYPE" in
+            js) jq -r '.version // empty' ;;
+            python) python3 -c "
+        import re, sys
+        m = re.search(r'version\s*=\s*[\"\'](.*?)[\"\']', sys.stdin.read())
+        print(m.group(1) if m else '')" ;;
+            file) tr -d '[:space:]' ;;
+          esac
+        }
+        version_at() { git show "$1:$file" 2>/dev/null | read_version; }
+
+        # Bumped by hand: the pull request's own commits change the version,
+        # compared with the base where the branch left it (not base.sha, which
+        # is stale once another pull request has bumped the base). The branch
+        # is fetched to read its version file only: never run anything from it.
+        if [ -n "$NUMBER" ] && [ -n "$HEAD_SHA" ] && [ -n "$MERGED" ]; then
+          git fetch -q origin "refs/pull/$NUMBER/head" "$BRANCH"
+          fork_point=$(git merge-base "$HEAD_SHA" "$MERGED^1")
+          if [ "$(version_at "$fork_point")" != "$(version_at "$HEAD_SHA")" ]; then
+            echo "::notice::#$NUMBER already bumped $file by hand: no second bump."
+            exit 0
+          fi
+        fi
+
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        suffix=""
+        [ -n "$NUMBER" ] && suffix=" (#$NUMBER)"
+        # Bumps the base as it is now, so parallel pull requests never claim
+        # the same number; retries if it moves between the bump and the push.
+        for attempt in 1 2 3; do
+          git fetch -q origin "$BRANCH"
+          git checkout -q -B "$BRANCH" "origin/$BRANCH"
+          current=$(read_version < "$file")
+          [ -z "$current" ] && echo "::error::No version found in $file" && exit 1
+          IFS=. read -r major minor patch <<< "${current%%-*}"
+          case "$LEVEL" in
+            major) next="$((major + 1)).0.0" ;;
+            minor) next="$major.$((minor + 1)).0" ;;
+            patch) next="$major.$minor.$((patch + 1))" ;;
+          esac
+          # Only the version string changes, so the file keeps its formatting.
+          case "$TYPE" in
+            js) sed -i -E "0,/\"version\": *\"[^\"]*\"/s//\"version\": \"$next\"/" "$file" ;;
+            python) sed -i -E "0,/(version[[:space:]]*=[[:space:]]*)([\"'])[^\"']*[\"']/s//\\1\\2$next\\2/" "$file" ;;
+            file) printf '%s\n' "$next" > "$file" ;;
+          esac
+          git commit -q -am "${MESSAGE//\{version\}/$next}$suffix"
+          if git push -q origin "HEAD:$BRANCH"; then
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "version=$next" >> "$GITHUB_OUTPUT"
+            echo "::notice::Bumped the version: v$current → v$next."
+            exit 0
+          fi
+        done
+        echo "::error::Could not push the version bump to $BRANCH."
+        exit 1
