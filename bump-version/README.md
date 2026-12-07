@@ -62,6 +62,9 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      # To read the pull request and its comments in a private repository
+      issues: read
+      pull-requests: read
     outputs:
       level: ${{ steps.version.outputs.level }}
     steps:
@@ -106,4 +109,6 @@ jobs:
         with:
           version: ${{ needs.bump.outputs.version }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+          # main may have moved on since the bump: tag the bump commit
+          target: ${{ needs.bump.outputs.sha }}
 ```

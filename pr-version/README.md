@@ -39,4 +39,4 @@ Pair it with [bump-version](../bump-version) to bump on merge.
 | `current` | Current version on the base branch |
 | `next` | Version merging will release; empty without a version line |
 
-No checkout is needed: the pull request, its comments and the version file are read through the API.
+No checkout is needed: the pull request, its comments and the version file are read through the API. In a private repository, the job needs `contents: read`, `issues: read` and `pull-requests: read`.
